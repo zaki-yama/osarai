@@ -1,9 +1,9 @@
 import { Hono } from "hono";
 import { judgeAnswer, suggestTranslations } from "./gemini";
 import { sendPushToAll, sendReviewReminder } from "./push";
-import { nextSrsState } from "./srs";
+import { nextSrsState, shuffle, weightedSample } from "./srs";
 import type { JudgeResult, Sentence } from "../shared/types";
-import { MASTERY_STREAK } from "../shared/srs";
+import { DAILY_REVIEW_LIMIT, MASTERY_STREAK } from "../shared/srs";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -72,10 +72,30 @@ app.delete("/api/sentences/:id", async (c) => {
 });
 
 app.get("/api/review/queue", async (c) => {
-	const { results } = await c.env.DB.prepare(
-		"SELECT * FROM sentences WHERE due_at <= datetime('now') ORDER BY due_at ASC, id ASC",
-	).all<Sentence>();
-	return c.json({ sentences: results });
+	const [{ results: due }, { results: reviewedTodayRows }] = await Promise.all([
+		// overdue_days: 期限からの経過日数。期限超過が長い/streak が低い文ほど優先的に選ばれるようにする重み計算に使う
+		c.env.DB.prepare(
+			`SELECT *, (julianday('now') - julianday(due_at)) AS overdue_days
+			 FROM sentences WHERE due_at <= datetime('now')`,
+		).all<Sentence & { overdue_days: number }>(),
+		// JST の「今日」にレビュー済みの文(不正解による当日中の再出題は上限にカウントしない)
+		c.env.DB.prepare(
+			`SELECT DISTINCT sentence_id FROM reviews
+			 WHERE date(reviewed_at, '+9 hours') = date('now', '+9 hours')`,
+		).all<{ sentence_id: number }>(),
+	]);
+
+	const reviewedTodayIds = new Set(reviewedTodayRows.map((r) => r.sentence_id));
+	const retry = due.filter((s) => reviewedTodayIds.has(s.id));
+	const unreviewed = due.filter((s) => !reviewedTodayIds.has(s.id));
+	const remaining = Math.max(0, DAILY_REVIEW_LIMIT - reviewedTodayIds.size);
+	const fresh = weightedSample(
+		unreviewed,
+		(s) => (Math.max(0, s.overdue_days) + 1) / (s.streak + 1),
+		remaining,
+	);
+
+	return c.json({ sentences: shuffle([...retry, ...fresh]) });
 });
 
 app.post("/api/review/:id/judge", async (c) => {
