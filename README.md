@@ -17,6 +17,8 @@ See [docs/spec.md](docs/spec.md) for the full spec and implementation plan (Japa
 
 ## Development
 
+Requires Node.js 24 and pnpm 10 (pinned in `.node-version` and `package.json`).
+
 ```sh
 pnpm install
 pnpm exec wrangler d1 migrations apply osarai --local
